@@ -1,0 +1,12 @@
+# 環境変数・認証情報（絶対にコミットしない）
+.env
+credentials.json
+
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+
+# OS
+.DS_Store
+Thumbs.db

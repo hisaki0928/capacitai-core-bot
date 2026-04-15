@@ -1,0 +1,69 @@
+// Core — Multi-tenant Prisma schema
+// All data is hard-isolated by guild_id.
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider  = "postgresql"
+  url       = env("DATABASE_URL")
+  directUrl = env("DIRECT_URL") // for connection pooling (Neon/Supabase)
+}
+
+// ── Discord サーバー単位の設定 ────────────────────────────────────────────────
+model Guild {
+  id                String   @id @default(cuid())
+  guildId           String   @unique
+  name              String
+  boardChannelId    String?  // ✅リアクション募集ボード
+  progressChannelId String?  // 案件スレッド投下先
+  driveFolderId     String?  // Google Drive 親フォルダ
+  customMessage     String?  // スレッド開設時のカスタムメッセージ
+  createdAt         DateTime @default(now())
+  updatedAt         DateTime @updatedAt
+
+  tasks   Task[]
+  members Member[]
+
+  @@index([guildId])
+}
+
+// ── 案件タスク ────────────────────────────────────────────────────────────────
+model Task {
+  id          String    @id @default(cuid())
+  guildId     String
+  guild       Guild     @relation(fields: [guildId], references: [guildId], onDelete: Cascade)
+  projectName String
+  workerName  String
+  workerEmail String?
+  threadId    String    @unique // Discord スレッド ID
+  driveUrl    String?
+  status      String    @default("進行中") // 進行中 | 完了 | 保留
+  deadline    DateTime?
+  assignType  String    @default("reaction") // reaction | assign
+  createdAt   DateTime  @default(now())
+  updatedAt   DateTime  @updatedAt
+
+  @@index([guildId])
+  @@index([guildId, deadline])
+  @@index([threadId])
+}
+
+// ── メンバー XP ───────────────────────────────────────────────────────────────
+model Member {
+  id          String   @id @default(cuid())
+  guildId     String
+  guild       Guild    @relation(fields: [guildId], references: [guildId], onDelete: Cascade)
+  discordId   String
+  displayName String
+  email       String?
+  xp          Int      @default(0)
+  level       Int      @default(1)
+  rank        String   @default("見習い")
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  @@unique([guildId, discordId])
+  @@index([guildId])
+}

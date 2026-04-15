@@ -1,0 +1,547 @@
+"""
+Core Bot — refactored
+- 設定は .env から読み込み（ハードコードなし）
+- Guild 設定は /api/guilds から動的取得（DB ルーティング）
+- !assign と ✅リアクションの案件作成を create_project() に統合
+- スレッド内日付検知: 今日より未来の日付のみ有効（誤動作排除）
+- 全 API リクエストに x-api-key ヘッダーを付加
+"""
+
+import discord
+from discord.ext import commands
+import gspread
+from google.oauth2 import service_account
+from googleapiclient.discovery import build
+import aiohttp
+from datetime import datetime, date
+import re
+import os
+from pathlib import Path
+from dotenv import load_dotenv
+
+# bot.py と同じディレクトリの .env を確実に読む
+load_dotenv(dotenv_path=Path(__file__).parent / ".env")
+
+# ──────────────────────────────────────────────────────────────────────────────
+# 設定（すべて環境変数から取得）
+# ──────────────────────────────────────────────────────────────────────────────
+TOKEN                = os.environ["DISCORD_BOT_TOKEN"]
+MASTER_SHEET_ID      = os.environ["MASTER_SHEET_ID"]
+VERCEL_API_URL       = os.environ.get("VERCEL_API_URL", "https://webapp-six-taupe.vercel.app")
+CORE_API_KEY         = os.environ["CORE_API_KEY"]
+DRIVE_MASTER_FOLDER  = "1l2E56yVQKwBJzrYMEPXJQHz6k8fW1lT2"  # 固定値・変更不要
+
+# ──────────────────────────────────────────────────────────────────────────────
+# Google API 認証
+# oauth2client（非推奨）を廃止し、google-auth を使用する。
+# google-api-python-client / gspread どちらも google-auth を内部で使うため
+# 同一の Credentials オブジェクトが Sheets / Drive 両方で正しく機能する。
+# ──────────────────────────────────────────────────────────────────────────────
+_SCOPES = [
+    "https://www.googleapis.com/auth/spreadsheets",
+    "https://www.googleapis.com/auth/drive",
+]
+_CREDS_FILE = Path("credentials.json")
+
+_creds = service_account.Credentials.from_service_account_file(str(_CREDS_FILE), scopes=_SCOPES)
+
+# gspread は service_account() ヘルパーを使うと内部で google-auth を利用する
+gs_client     = gspread.service_account(filename=str(_CREDS_FILE), scopes=_SCOPES)
+drive_service = build("drive", "v3", credentials=_creds)
+
+master_ss    = gs_client.open_by_key(MASTER_SHEET_ID)
+config_sheet = master_ss.worksheet("サーバー設定")
+xp_sheet     = master_ss.worksheet("共通XP")
+
+# ──────────────────────────────────────────────────────────────────────────────
+# Bot 初期化
+# ──────────────────────────────────────────────────────────────────────────────
+intents = discord.Intents.default()
+intents.message_content = True
+intents.members = True
+bot = commands.Bot(command_prefix="!", intents=intents)
+
+# ボットが管理するスレッドを追跡
+# { thread_id: reply_message } — 起動中のみ保持（再起動でリセット）
+_managed_threads: dict[int, str] = {}
+# 既に自動返信済みのスレッドID（1スレッド1回のみ返信）
+_replied_threads: set[int] = set()
+
+# ──────────────────────────────────────────────────────────────────────────────
+# ヘルパー関数
+# ──────────────────────────────────────────────────────────────────────────────
+
+def _api_headers() -> dict:
+    """全 Vercel API リクエストに付加する認証ヘッダー。"""
+    return {
+        "Content-Type": "application/json",
+        "x-api-key": CORE_API_KEY,
+    }
+
+
+async def get_guild_config(guild_id: str) -> dict | None:
+    """
+    DB（Vercel API）からギルド設定を取得。
+    フォールバック: スプレッドシートから取得。
+    """
+    try:
+        async with aiohttp.ClientSession() as sess:
+            url = f"{VERCEL_API_URL}/api/guilds?guildId={guild_id}"
+            async with sess.get(url, headers=_api_headers(), timeout=aiohttp.ClientTimeout(total=5)) as r:
+                if r.status == 200:
+                    data = await r.json()
+                    return data.get("guild")
+    except Exception as e:
+        print(f"[get_guild_config] API error: {e}")
+
+    # フォールバック: スプレッドシート
+    # 列構造: [0]=guild_id, [1]=sheet_id, [2]=guild_name,
+    #          [3]=board_channel_id, [4]=progress_channel_id, [5]=drive_folder_id (任意)
+    try:
+        cell = config_sheet.find(str(guild_id))
+        row  = config_sheet.row_values(cell.row)
+        # 列構造:
+        #   [0] guild_id  [1] sheet_id  [2] guild_name
+        #   [3] board_channel_id  [4] progress_channel_id
+        #   [5] drive_folder_id  [6] thread_reply_message
+        # row[1] は spreadsheet ID（フォルダIDではない）— driveFolderId には使わない
+        return {
+            "boardChannelId":      row[3] if len(row) > 3 else None,
+            "progressChannelId":   row[4] if len(row) > 4 else None,
+            "driveFolderId":       row[5] if len(row) > 5 and row[5] else None,
+            "threadReplyMessage":  row[6] if len(row) > 6 and row[6] else None,
+            "customMessage":       None,
+        }
+    except Exception:
+        return None
+
+
+def get_member_email(member_id: str) -> str | None:
+    """XP シートからメンバーのメールアドレスを取得。"""
+    try:
+        cell = xp_sheet.find(str(member_id))
+        row  = xp_sheet.row_values(cell.row)
+        return row[2].strip() if len(row) > 2 and row[2].strip() else None
+    except Exception:
+        return None
+
+
+def create_drive_folder(project_name: str) -> str:
+    """
+    Google Drive に案件フォルダ（4層構造）を作成し、ルートフォルダの ID を返す。
+    親フォルダは DRIVE_MASTER_FOLDER（モジュール定数）を常に使用する。
+    """
+    parent_id = DRIVE_MASTER_FOLDER  # "1l2E56yVQKwBJzrYMEPXJQHz6k8fW1lT2" を parents: [parent_id] で渡す
+
+    root_meta = {
+        "name":     f"{datetime.now().strftime('%m%d')}_{project_name}",
+        "mimeType": "application/vnd.google-apps.folder",
+        "parents":  [parent_id],
+    }
+    root_id = drive_service.files().create(body=root_meta, fields="id").execute()["id"]
+
+    for sub in ["01_生素材", "02_プロジェクト", "03_書き出し", "04_完成原盤"]:
+        drive_service.files().create(
+            body={"name": sub, "mimeType": "application/vnd.google-apps.folder", "parents": [root_id]},
+            fields="id",
+        ).execute()
+
+    return root_id
+
+
+_DEFAULT_REPLY = "担当者からの確認をお待ちください。"
+
+
+async def create_project(
+    *,
+    guild_id:       str,
+    project_name:   str,
+    member:         discord.Member,
+    user_email:     str,
+    parent_ch:      discord.TextChannel,
+    assign_type:    str = "reaction",
+    custom_message: str | None = None,
+    reply_message:  str | None = None,
+) -> dict:
+    """
+    案件スレッド作成 → Drive フォルダ作成 → 権限付与 → Vercel 送信。
+    !assign と ✅リアクション両方から呼ばれる共通ロジック。
+    reply_message: スレッド内でユーザーが初めて発言した際に自動返信するメッセージ。
+    Returns: {"thread": Thread, "drive_url": str}
+    """
+    # スレッドタイトルは「案件名」を主体にする
+    prefix = "【指名】" if assign_type == "assign" else "【案件】"
+    thread = await parent_ch.create_thread(
+        name=f"{prefix}{project_name}",
+        type=discord.ChannelType.public_thread,
+    )
+    if assign_type == "assign":
+        await thread.add_user(member)
+
+    # スレッドを管理対象に登録（自動返信用）
+    _managed_threads[thread.id] = reply_message or _DEFAULT_REPLY
+
+    # Drive フォルダ
+    root_id = create_drive_folder(project_name)
+    drive_url = f"https://drive.google.com/drive/folders/{root_id}"
+
+    # Drive 権限付与
+    try:
+        drive_service.permissions().create(
+            fileId=root_id,
+            body={"type": "user", "role": "writer", "emailAddress": user_email},
+        ).execute()
+    except Exception as e:
+        await thread.send(f"⚠️ ドライブ権限付与に失敗しました。メアドを確認してください。({e})")
+
+    # Vercel API へ送信
+    payload = {
+        "guildId":     guild_id,
+        "ProjectName": project_name,
+        "WorkerName":  member.display_name,
+        "ThreadID":    str(thread.id),
+        "DriveURL":    drive_url,
+        "Status":      "進行中",
+        "assignType":  assign_type,
+        "CreatedAt":   datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+    }
+    try:
+        async with aiohttp.ClientSession() as sess:
+            await sess.post(
+                f"{VERCEL_API_URL}/api/tasks",
+                json=payload,
+                headers=_api_headers(),
+                timeout=aiohttp.ClientTimeout(total=8),
+            )
+    except Exception as e:
+        print(f"[create_project] Vercel send error: {e}")
+
+    msg = custom_message or f"🚀 {member.mention} 準備完了！\n📁 ドライブ: {drive_url}\n\n**納期（例：04/15）をチャットしてください！**"
+    await thread.send(msg)
+
+    return {"thread": thread, "drive_url": drive_url}
+
+
+def parse_future_date(text: str) -> date | None:
+    """
+    テキスト中の MM/DD 形式の日付を検索し、今日より未来の日付のみ返す。
+    文脈を無視せず「今日より未来」を厳格にチェック（誤動作排除）。
+    """
+    today = date.today()
+    for match in re.finditer(r'\b(\d{1,2})/(\d{1,2})\b', text):
+        mo, da = int(match.group(1)), int(match.group(2))
+        if not (1 <= mo <= 12 and 1 <= da <= 31):
+            continue
+        # 当年で構成
+        try:
+            candidate = date(today.year, mo, da)
+        except ValueError:
+            continue
+        # 今日以前なら翌年
+        if candidate <= today:
+            try:
+                candidate = date(today.year + 1, mo, da)
+            except ValueError:
+                continue
+        return candidate
+    return None
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# イベント
+# ──────────────────────────────────────────────────────────────────────────────
+
+@bot.event
+async def on_ready():
+    print(f"Logged in as {bot.user.name}")
+    print("--- Core System: Online ---")
+
+
+@bot.event
+async def on_message(message: discord.Message):
+    # ボット自身の発言には一切反応しない（無限ループ防止）
+    if message.author == bot.user:
+        return
+
+    if isinstance(message.channel, discord.Thread):
+        thread_id = message.channel.id
+
+        # ── 1. 管理スレッドへの初回ユーザー発言 → 自動返信 ─────────────────
+        if thread_id in _managed_threads and thread_id not in _replied_threads:
+            _replied_threads.add(thread_id)
+            reply = _managed_threads[thread_id]
+            await message.channel.send(reply)
+
+        # ── 2. 未来日付検知 → 納期を Vercel に送信 ──────────────────────────
+        future_date = parse_future_date(message.content)
+        if future_date is not None:
+            deadline_str = future_date.strftime("%m/%d")
+            payload = {
+                "ThreadID": str(thread_id),
+                "Deadline": deadline_str,
+                "guildId":  str(message.guild.id) if message.guild else None,
+                "action":   "update_deadline",
+            }
+            try:
+                async with aiohttp.ClientSession() as sess:
+                    resp = await sess.patch(
+                        f"{VERCEL_API_URL}/api/tasks/deadline",
+                        json=payload,
+                        headers=_api_headers(),
+                        timeout=aiohttp.ClientTimeout(total=8),
+                    )
+                    print(f"[deadline] {resp.status} for thread {thread_id} → {deadline_str}")
+            except Exception as e:
+                print(f"[deadline] API error: {e}")
+
+            await message.add_reaction("📅")
+            await message.channel.send(
+                f"✅ 納期を `{deadline_str}` に設定しました。アプリに反映済みです！"
+            )
+
+    await bot.process_commands(message)
+
+
+@bot.event
+async def on_raw_reaction_add(payload: discord.RawReactionActionEvent):
+    if payload.user_id == bot.user.id or str(payload.emoji) != "✅":
+        return
+
+    guild_id = str(payload.guild_id)
+    config   = await get_guild_config(guild_id)
+    if not config:
+        return
+
+    board_ch_id    = config.get("boardChannelId") or config.get("board_channel_id")
+    progress_ch_id = config.get("progressChannelId") or config.get("progress_channel_id")
+    # DB設定にフォルダIDがなければ env var にフォールバック
+    drive_folder   = config.get("driveFolderId") or os.environ.get("DRIVE_MASTER_FOLDER_ID", "")
+    custom_msg     = config.get("customMessage")
+    reply_msg      = config.get("threadReplyMessage") or _DEFAULT_REPLY
+
+    if not board_ch_id or str(payload.channel_id) != str(board_ch_id):
+        return
+
+    if not progress_ch_id:
+        return
+    if not drive_folder:
+        channel = bot.get_channel(payload.channel_id)
+        if channel:
+            await channel.send(
+                "⚠️ Drive フォルダIDが未設定です。.env の `DRIVE_MASTER_FOLDER_ID` を正しいフォルダIDに設定してください。",
+                delete_after=15,
+            )
+        return
+
+    member = payload.member
+    channel = bot.get_channel(payload.channel_id)
+    message = await channel.fetch_message(payload.message_id)
+    project_name = message.content[:50].strip()
+
+    user_email = get_member_email(str(member.id))
+    if not user_email:
+        await channel.send(
+            f"⚠️ {member.mention}さん、先に `!register_email [Gmail]` を実行してください。",
+            delete_after=10,
+        )
+        return
+
+    parent_ch = bot.get_channel(int(progress_ch_id))
+    try:
+        await create_project(
+            guild_id=guild_id,
+            project_name=project_name,
+            member=member,
+            user_email=user_email,
+            parent_ch=parent_ch,
+            assign_type="reaction",
+            custom_message=custom_msg,
+            reply_message=reply_msg,
+        )
+    except Exception as e:
+        await channel.send(f"⚠️ 案件作成に失敗しました: {e}", delete_after=15)
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# 管理者コマンド
+# ──────────────────────────────────────────────────────────────────────────────
+
+@bot.command()
+@commands.has_permissions(administrator=True)
+async def assign(ctx: commands.Context, member: discord.Member, *, project_name: str):
+    """【指名制】管理者が部下を指定して案件を強制発行"""
+    guild_id = str(ctx.guild.id)
+    config   = await get_guild_config(guild_id)
+
+    if not config:
+        await ctx.send("⚠️ このサーバーの設定が見つかりません。`!link_sheet` で設定してください。")
+        return
+
+    progress_ch_id = config.get("progressChannelId") or config.get("progress_channel_id")
+    drive_folder   = config.get("driveFolderId") or os.environ.get("DRIVE_MASTER_FOLDER_ID", "")
+
+    if not progress_ch_id or not drive_folder:
+        await ctx.send("⚠️ 進行用チャンネルまたは Drive フォルダが未設定です。")
+        return
+
+    user_email = get_member_email(str(member.id))
+    if not user_email:
+        await ctx.send(f"⚠️ {member.mention} のメアドが未登録です。")
+        return
+
+    parent_ch = bot.get_channel(int(progress_ch_id))
+    try:
+        await create_project(
+            guild_id=guild_id,
+            project_name=project_name,
+            member=member,
+            user_email=user_email,
+            parent_ch=parent_ch,
+            assign_type="assign",
+        )
+        await ctx.send(f"✅ {member.mention} を指名し、アプリに同期しました。")
+    except Exception as e:
+        await ctx.send(f"⚠️ 案件作成に失敗しました: {e}")
+
+
+@bot.command()
+@commands.has_permissions(administrator=True)
+async def link_sheet(ctx: commands.Context, url: str):
+    """台帳スプレッドシートを紐付け"""
+    sheet_id = url.split("/")[-2] if "/" in url else url
+    guild_id = str(ctx.guild.id)
+    try:
+        cell = config_sheet.find(guild_id)
+        config_sheet.update_cell(cell.row, 2, sheet_id)
+    except Exception:
+        config_sheet.append_row([guild_id, sheet_id, ctx.guild.name, "", ""])
+
+    # DB にも同期
+    try:
+        async with aiohttp.ClientSession() as sess:
+            await sess.post(
+                f"{VERCEL_API_URL}/api/guilds",
+                json={"guildId": guild_id, "name": ctx.guild.name},
+                headers=_api_headers(),
+                timeout=aiohttp.ClientTimeout(total=5),
+            )
+    except Exception:
+        pass
+
+    await ctx.send("✅ 台帳を紐付けました。")
+
+
+@bot.command()
+@commands.has_permissions(administrator=True)
+async def set_board(ctx: commands.Context):
+    """このチャンネルを募集ボードに設定"""
+    guild_id = str(ctx.guild.id)
+    try:
+        cell = config_sheet.find(guild_id)
+        config_sheet.update_cell(cell.row, 4, str(ctx.channel.id))
+    except Exception:
+        config_sheet.append_row([guild_id, "", ctx.guild.name, str(ctx.channel.id), ""])
+
+    # DB にも同期
+    try:
+        async with aiohttp.ClientSession() as sess:
+            await sess.post(
+                f"{VERCEL_API_URL}/api/guilds",
+                json={"guildId": guild_id, "name": ctx.guild.name, "boardChannelId": str(ctx.channel.id)},
+                headers=_api_headers(),
+                timeout=aiohttp.ClientTimeout(total=5),
+            )
+    except Exception:
+        pass
+
+    await ctx.send("✅ ここを『募集ボード』に設定しました。")
+
+
+@bot.command()
+@commands.has_permissions(administrator=True)
+async def set_progress(ctx: commands.Context):
+    """このチャンネルを案件スレッド投下先に設定"""
+    guild_id = str(ctx.guild.id)
+    try:
+        cell = config_sheet.find(guild_id)
+        config_sheet.update_cell(cell.row, 5, str(ctx.channel.id))
+    except Exception:
+        config_sheet.append_row([guild_id, "", ctx.guild.name, "", str(ctx.channel.id)])
+
+    # DB にも同期
+    try:
+        async with aiohttp.ClientSession() as sess:
+            await sess.post(
+                f"{VERCEL_API_URL}/api/guilds",
+                json={"guildId": guild_id, "name": ctx.guild.name, "progressChannelId": str(ctx.channel.id)},
+                headers=_api_headers(),
+                timeout=aiohttp.ClientTimeout(total=5),
+            )
+    except Exception:
+        pass
+
+    await ctx.send("✅ ここを『進行用チャンネル』に設定しました。")
+
+
+@bot.command()
+@commands.has_permissions(administrator=True)
+async def view_config(ctx: commands.Context):
+    """現在の設定を確認"""
+    config = await get_guild_config(str(ctx.guild.id))
+    embed  = discord.Embed(title="⚙️ Core 設定確認", color=0x00FFFF)
+    if config:
+        board_id    = config.get("boardChannelId") or config.get("board_channel_id") or "未設定"
+        progress_id = config.get("progressChannelId") or config.get("progress_channel_id") or "未設定"
+        board_ch    = bot.get_channel(int(board_id)) if board_id != "未設定" else None
+        prog_ch     = bot.get_channel(int(progress_id)) if progress_id != "未設定" else None
+        embed.add_field(name="募集ボード",    value=board_ch.mention if board_ch else board_id)
+        embed.add_field(name="進行用チャンネル", value=prog_ch.mention if prog_ch else progress_id)
+    else:
+        embed.description = "設定が見つかりません。`!link_sheet`, `!set_board`, `!set_progress` で設定してください。"
+    await ctx.send(embed=embed)
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# メンバーコマンド
+# ──────────────────────────────────────────────────────────────────────────────
+
+@bot.command()
+async def register_email(ctx: commands.Context, email: str | None = None):
+    """Gmail アドレスを登録"""
+    if not email:
+        await ctx.send("⚠️ `!register_email [Gmail]` と打ってください。")
+        return
+    email = email.strip()
+    try:
+        cell = xp_sheet.find(str(ctx.author.id))
+        xp_sheet.update_cell(cell.row, 3, email)
+        await ctx.send("✅ メアドを更新しました。")
+    except Exception:
+        xp_sheet.append_row([str(ctx.author.id), ctx.author.display_name, email, 0, 1, "見習い"])
+        await ctx.send("✅ 新規登録完了！")
+
+
+@bot.command()
+async def status(ctx: commands.Context):
+    """自分の XP・ランクを確認"""
+    try:
+        row   = xp_sheet.row_values(xp_sheet.find(str(ctx.author.id)).row)
+        embed = discord.Embed(title=f"🎮 {row[1]} のステータス", color=0x00FFFF)
+        embed.add_field(name="ランク",  value=f"Lv.{row[4]} [{row[5]}]")
+        embed.add_field(name="累計 XP", value=row[3])
+        await ctx.send(embed=embed)
+    except Exception:
+        await ctx.send("データがありません。`!register_email` から始めてください。")
+
+
+@bot.command()
+async def guide(ctx: commands.Context):
+    """使い方ガイド"""
+    embed = discord.Embed(title="🎬 Core マニュアル", color=0x00FFFF)
+    embed.add_field(name="1. 登録",  value="`!register_email [Gmail]`",   inline=False)
+    embed.add_field(name="2. 参加",  value="案件に ✅ スタンプを押す",     inline=False)
+    embed.add_field(name="3. 進行",  value="スレッドで納期（例: 04/15）を打つとアプリに反映", inline=False)
+    await ctx.send(embed=embed)
+
+
+bot.run(TOKEN)

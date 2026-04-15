@@ -1,0 +1,7 @@
+discord.py==2.7.1
+aiohttp==3.13.3
+python-dotenv==1.2.2
+gspread==6.2.1
+google-auth==2.49.1
+google-api-python-client==2.193.0
+google-auth-httplib2==0.3.0
