@@ -8,14 +8,17 @@ Core Bot — refactored
 """
 
 import discord
-from discord.ext import commands
+from discord.ext import commands, tasks
 import gspread
 from google.oauth2 import service_account
 from googleapiclient.discovery import build
 import aiohttp
 from datetime import datetime, date
+import datetime as dt_module # 互換性のため
 import re
 import os
+import base64
+import tempfile
 from pathlib import Path
 from dotenv import load_dotenv
 
@@ -33,20 +36,34 @@ DRIVE_MASTER_FOLDER  = "1l2E56yVQKwBJzrYMEPXJQHz6k8fW1lT2"  # 固定値・変更
 
 # ──────────────────────────────────────────────────────────────────────────────
 # Google API 認証
-# oauth2client（非推奨）を廃止し、google-auth を使用する。
-# google-api-python-client / gspread どちらも google-auth を内部で使うため
-# 同一の Credentials オブジェクトが Sheets / Drive 両方で正しく機能する。
+# GOOGLE_CREDENTIALS_B64 環境変数（base64）が優先。なければ credentials.json を読む。
+# Railway など Secret File 非対応環境での運用を想定。
 # ──────────────────────────────────────────────────────────────────────────────
 _SCOPES = [
     "https://www.googleapis.com/auth/spreadsheets",
     "https://www.googleapis.com/auth/drive",
 ]
-_CREDS_FILE = Path("credentials.json")
 
-_creds = service_account.Credentials.from_service_account_file(str(_CREDS_FILE), scopes=_SCOPES)
+def _resolve_creds_file() -> str:
+    """
+    GOOGLE_CREDENTIALS_B64 env var があれば一時ファイルに展開して返す。
+    なければ credentials.json のパスをそのまま返す。
+    """
+    b64 = os.environ.get("GOOGLE_CREDENTIALS_B64")
+    if b64:
+        data = base64.b64decode(b64)
+        tmp = tempfile.NamedTemporaryFile(mode="wb", suffix=".json", delete=False)
+        tmp.write(data)
+        tmp.flush()
+        return tmp.name
+    return str(Path("credentials.json"))
+
+_CREDS_FILE = _resolve_creds_file()
+
+_creds = service_account.Credentials.from_service_account_file(_CREDS_FILE, scopes=_SCOPES)
 
 # gspread は service_account() ヘルパーを使うと内部で google-auth を利用する
-gs_client     = gspread.service_account(filename=str(_CREDS_FILE), scopes=_SCOPES)
+gs_client     = gspread.service_account(filename=_CREDS_FILE, scopes=_SCOPES)
 drive_service = build("drive", "v3", credentials=_creds)
 
 master_ss    = gs_client.open_by_key(MASTER_SHEET_ID)
@@ -66,6 +83,10 @@ bot = commands.Bot(command_prefix="!", intents=intents)
 _managed_threads: dict[int, str] = {}
 # 既に自動返信済みのスレッドID（1スレッド1回のみ返信）
 _replied_threads: set[int] = set()
+
+# タスクリマインド用データ
+# { thread_id: {"task": str, "user_id": int, "deadline": datetime} }
+tasks_db: dict[int, dict] = {}
 
 # ──────────────────────────────────────────────────────────────────────────────
 # ヘルパー関数
@@ -181,6 +202,13 @@ async def create_project(
     # スレッドを管理対象に登録（自動返信用）
     _managed_threads[thread.id] = reply_message or _DEFAULT_REPLY
 
+    # リマインド用にタスク情報を初期登録（納期は後ほど message から取得）
+    tasks_db[thread.id] = {
+        "task": project_name,
+        "user_id": member.id,
+        "deadline": None
+    }
+
     # Drive フォルダ
     root_id = create_drive_folder(project_name)
     drive_url = f"https://drive.google.com/drive/folders/{root_id}"
@@ -247,6 +275,30 @@ def parse_future_date(text: str) -> date | None:
     return None
 
 
+@tasks.loop(hours=24)  # 24時間ごとに実行
+async def deadline_check():
+    now = dt_module.datetime.now()
+    for channel_id, info in tasks_db.items():
+        deadline = info.get("deadline")
+        if not deadline:
+            continue
+            
+        # 3日前、2日前、1日前、当日の場合に通知
+        diff = (deadline - now).days + 1
+        if 0 <= diff <= 3:
+            channel = bot.get_channel(channel_id)
+            if channel:
+                try:
+                    user = await bot.fetch_user(info["user_id"])
+                    days_text = f"{diff}日前" if diff > 0 else "当日"
+                    await channel.send(
+                        f"⏰ {user.mention} リマインド！\n"
+                        f"**{info['task']}** の納期まであと **{days_text}** です！（期限: {deadline.strftime('%m/%d')}）"
+                    )
+                except Exception as e:
+                    print(f"[deadline_check] Error fetching user or sending message: {e}")
+
+
 # ──────────────────────────────────────────────────────────────────────────────
 # イベント
 # ──────────────────────────────────────────────────────────────────────────────
@@ -255,6 +307,9 @@ def parse_future_date(text: str) -> date | None:
 async def on_ready():
     print(f"Logged in as {bot.user.name}")
     print("--- Core System: Online ---")
+    if not deadline_check.is_running():
+        deadline_check.start()
+        print("--- Deadline Check: Started ---")
 
 
 @bot.event
@@ -298,6 +353,18 @@ async def on_message(message: discord.Message):
             await message.channel.send(
                 f"✅ 納期を `{deadline_str}` に設定しました。アプリに反映済みです！"
             )
+
+            # リマインド用データベースを更新
+            if thread_id in tasks_db:
+                # MM/DD を datetime に変換（当年想定、過去なら翌年）
+                year = date.today().year
+                try:
+                    dt = dt_module.datetime(year, future_date.month, future_date.day)
+                    if dt.date() < date.today():
+                        dt = dt.replace(year=year + 1)
+                    tasks_db[thread_id]["deadline"] = dt
+                except ValueError:
+                    pass
 
     await bot.process_commands(message)
 
@@ -368,14 +435,23 @@ async def on_raw_reaction_add(payload: discord.RawReactionActionEvent):
 
 @bot.command()
 @commands.has_permissions(administrator=True)
-async def assign(ctx: commands.Context, member: discord.Member, *, project_name: str):
-    """【指名制】管理者が部下を指定して案件を強制発行"""
+async def assign(ctx: commands.Context, member: discord.Member, *, content: str):
+    """【指名制】管理者が部下を指定して案件を強制発行 (!assign @メンバ [MM/DD] 案件名)"""
     guild_id = str(ctx.guild.id)
     config   = await get_guild_config(guild_id)
 
     if not config:
         await ctx.send("⚠️ このサーバーの設定が見つかりません。`!link_sheet` で設定してください。")
         return
+
+    # 納期が含まれているかチェック (MM/DD形式)
+    deadline_match = re.match(r'^(\d{1,2}/\d{1,2})\s+(.*)$', content)
+    if deadline_match:
+        deadline_str = deadline_match.group(1)
+        project_name = deadline_match.group(2)
+    else:
+        deadline_str = None
+        project_name = content
 
     progress_ch_id = config.get("progressChannelId") or config.get("progress_channel_id")
     drive_folder   = config.get("driveFolderId") or os.environ.get("DRIVE_MASTER_FOLDER_ID", "")
@@ -391,7 +467,7 @@ async def assign(ctx: commands.Context, member: discord.Member, *, project_name:
 
     parent_ch = bot.get_channel(int(progress_ch_id))
     try:
-        await create_project(
+        result = await create_project(
             guild_id=guild_id,
             project_name=project_name,
             member=member,
@@ -399,7 +475,30 @@ async def assign(ctx: commands.Context, member: discord.Member, *, project_name:
             parent_ch=parent_ch,
             assign_type="assign",
         )
-        await ctx.send(f"✅ {member.mention} を指名し、アプリに同期しました。")
+        thread = result["thread"]
+        
+        # 納期が指定されていれば tasks_db と Vercel を更新
+        if deadline_str:
+            future_date = parse_future_date(deadline_str)
+            if future_date:
+                # tasks_db 更新
+                year = date.today().year
+                dt = dt_module.datetime(year, future_date.month, future_date.day)
+                if dt.date() < date.today():
+                    dt = dt.replace(year=year + 1)
+                tasks_db[thread.id]["deadline"] = dt
+                
+                # Vercel 更新
+                payload = {
+                    "ThreadID": str(thread.id),
+                    "Deadline": deadline_str,
+                    "guildId":  guild_id,
+                    "action":   "update_deadline",
+                }
+                async with aiohttp.ClientSession() as sess:
+                    await sess.patch(f"{VERCEL_API_URL}/api/tasks/deadline", json=payload, headers=_api_headers())
+
+        await ctx.send(f"✅ {member.mention} を指名し、案件を作成しました。")
     except Exception as e:
         await ctx.send(f"⚠️ 案件作成に失敗しました: {e}")
 
@@ -536,11 +635,15 @@ async def status(ctx: commands.Context):
 
 @bot.command()
 async def guide(ctx: commands.Context):
-    """使い方ガイド"""
+    """使い方ガイド（更新版）"""
     embed = discord.Embed(title="🎬 Core マニュアル", color=0x00FFFF)
-    embed.add_field(name="1. 登録",  value="`!register_email [Gmail]`",   inline=False)
-    embed.add_field(name="2. 参加",  value="案件に ✅ スタンプを押す",     inline=False)
-    embed.add_field(name="3. 進行",  value="スレッドで納期（例: 04/15）を打つとアプリに反映", inline=False)
+    embed.add_field(name="1. 登録", value="`!register_email [Gmail]`")
+    embed.add_field(name="2. 参加", value="案件に ✅ スタンプを押す")
+    embed.add_field(name="3. 進行", value="スレッドで納期（例: 04/15）を打つとアプリに反映")
+    # 追加分
+    embed.add_field(name="4. 振分（管理用）", value="`!assign @担当者 [納期] 案件名`", inline=False)
+    embed.add_field(name="💡 通知", value="納期3日前から毎日、担当者に自動リマインドが飛びます", inline=False)
+    
     await ctx.send(embed=embed)
 
 
