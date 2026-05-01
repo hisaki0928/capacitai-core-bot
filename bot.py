@@ -85,8 +85,15 @@ _managed_threads: dict[int, str] = {}
 _replied_threads: set[int] = set()
 
 # タスクリマインド用データ
-# { thread_id: {"task": str, "user_id": int, "deadline": datetime} }
+# { thread_id: {"task": str, "user_id": int, "deadline": datetime, "guild_id": str} }
 tasks_db: dict[int, dict] = {}
+
+# ギルドごとのリマインド日数設定 { guild_id: [7, 3, 1] }
+guild_reminder_days: dict[str, list[int]] = {}
+DEFAULT_REMINDER_DAYS = [7, 3, 1]
+
+# セッション内でリマインド済みの (thread_id, days_before) を記録（重複送信防止）
+_reminded: set[tuple[int, int]] = set()
 
 # ──────────────────────────────────────────────────────────────────────────────
 # ヘルパー関数
@@ -147,17 +154,17 @@ def get_member_email(member_id: str) -> str | None:
         return None
 
 
-def create_drive_folder(project_name: str) -> str:
+def create_drive_folder(project_name: str, parent_id: str | None = None) -> str:
     """
     Google Drive に案件フォルダ（4層構造）を作成し、ルートフォルダの ID を返す。
-    親フォルダは DRIVE_MASTER_FOLDER（モジュール定数）を常に使用する。
+    parent_id が未指定ならデフォルトの DRIVE_MASTER_FOLDER を使用する。
     """
-    parent_id = DRIVE_MASTER_FOLDER  # "1l2E56yVQKwBJzrYMEPXJQHz6k8fW1lT2" を parents: [parent_id] で渡す
+    target_parent = parent_id or DRIVE_MASTER_FOLDER
 
     root_meta = {
         "name":     f"{datetime.now().strftime('%m%d')}_{project_name}",
         "mimeType": "application/vnd.google-apps.folder",
-        "parents":  [parent_id],
+        "parents":  [target_parent],
     }
     root_id = drive_service.files().create(body=root_meta, fields="id").execute()["id"]
 
@@ -180,6 +187,7 @@ async def create_project(
     member:         discord.Member,
     user_email:     str,
     parent_ch:      discord.TextChannel,
+    drive_id:       str | None = None,
     assign_type:    str = "reaction",
     custom_message: str | None = None,
     reply_message:  str | None = None,
@@ -204,13 +212,14 @@ async def create_project(
 
     # リマインド用にタスク情報を初期登録（納期は後ほど message から取得）
     tasks_db[thread.id] = {
-        "task": project_name,
-        "user_id": member.id,
-        "deadline": None
+        "task":     project_name,
+        "user_id":  member.id,
+        "deadline": None,
+        "guild_id": guild_id,
     }
 
     # Drive フォルダ
-    root_id = create_drive_folder(project_name)
+    root_id = create_drive_folder(project_name, parent_id=drive_id)
     drive_url = f"https://drive.google.com/drive/folders/{root_id}"
 
     # Drive 権限付与
@@ -277,39 +286,152 @@ def parse_future_date(text: str) -> date | None:
 
 @tasks.loop(hours=24)  # 24時間ごとに実行
 async def deadline_check():
-    now = dt_module.datetime.now()
-    for channel_id, info in tasks_db.items():
+    today = dt_module.date.today()
+    for thread_id, info in list(tasks_db.items()):
         deadline = info.get("deadline")
         if not deadline:
             continue
-            
-        # 3日前、2日前、1日前、当日の場合に通知
-        diff = (deadline - now).days + 1
-        if 0 <= diff <= 3:
-            channel = bot.get_channel(channel_id)
-            if channel:
-                try:
-                    user = await bot.fetch_user(info["user_id"])
-                    days_text = f"{diff}日前" if diff > 0 else "当日"
-                    await channel.send(
-                        f"⏰ {user.mention} リマインド！\n"
-                        f"**{info['task']}** の納期まであと **{days_text}** です！（期限: {deadline.strftime('%m/%d')}）"
-                    )
-                except Exception as e:
-                    print(f"[deadline_check] Error fetching user or sending message: {e}")
+
+        # deadline は datetime → date に統一して比較
+        dl_date = deadline.date() if isinstance(deadline, dt_module.datetime) else deadline
+        diff = (dl_date - today).days  # 今日から何日後か（0=当日, 負=超過）
+
+        guild_id      = str(info.get("guild_id", ""))
+        reminder_days = guild_reminder_days.get(guild_id, DEFAULT_REMINDER_DAYS)
+
+        # 設定されたいずれかの日数前 or 当日 にリマインド
+        should_remind = (diff in reminder_days) or (diff == 0)
+        if not should_remind:
+            continue
+
+        key = (thread_id, diff)
+        if key in _reminded:
+            continue  # このセッションで既に送信済み
+
+        channel = bot.get_channel(thread_id)
+        if not channel:
+            continue
+        try:
+            user      = await bot.fetch_user(info["user_id"])
+            days_text = f"**{diff}日前**" if diff > 0 else "**本日が期限**"
+            label     = "⚠️" if diff <= 1 else ("🔔" if diff <= 3 else "📅")
+            await channel.send(
+                f"{label} {user.mention} 納期リマインド！\n"
+                f"**{info['task']}** の期限まであと {days_text} です。\n"
+                f"（期限: {dl_date.strftime('%m/%d')} ／ 設定: {', '.join(str(d) + '日前' for d in reminder_days)}）"
+            )
+            _reminded.add(key)
+        except Exception as e:
+            print(f"[deadline_check] Error: {e}")
 
 
 # ──────────────────────────────────────────────────────────────────────────────
 # イベント
 # ──────────────────────────────────────────────────────────────────────────────
 
+def _load_reminder_settings():
+    """スプレッドシートの全行からリマインド設定（列8）を読み込む。"""
+    try:
+        rows = config_sheet.get_all_values()
+        for row in rows[1:]:  # ヘッダースキップ
+            if not row or not row[0]:
+                continue
+            gid = str(row[0]).strip()
+            reminder_col = row[7].strip() if len(row) > 7 and row[7].strip() else ""
+            if reminder_col:
+                try:
+                    days = sorted(
+                        set(int(d.strip()) for d in reminder_col.split(",") if d.strip().isdigit()),
+                        reverse=True,
+                    )
+                    if days:
+                        guild_reminder_days[gid] = days
+                except Exception:
+                    pass
+        print(f"[reminder] 設定読み込み完了: {len(guild_reminder_days)} サーバー")
+    except Exception as e:
+        print(f"[reminder] 設定読み込みエラー: {e}")
+
+
 @bot.event
 async def on_ready():
     print(f"Logged in as {bot.user.name}")
     print("--- Core System: Online ---")
+    _load_reminder_settings()
     if not deadline_check.is_running():
         deadline_check.start()
         print("--- Deadline Check: Started ---")
+
+
+@bot.event
+async def on_guild_join(guild: discord.Guild):
+    """新しいサーバーに参加したときにセットアップガイドを送信。"""
+    # スプレッドシートに自動登録（既存行があれば更新、なければ追加）
+    guild_id = str(guild.id)
+    try:
+        cell = config_sheet.find(guild_id)
+        config_sheet.update_cell(cell.row, 3, guild.name)
+    except Exception:
+        config_sheet.append_row([guild_id, "", guild.name, "", ""])
+
+    # Web API にも登録
+    try:
+        async with aiohttp.ClientSession() as sess:
+            await sess.post(
+                f"{VERCEL_API_URL}/api/guilds",
+                json={"guildId": guild_id, "name": guild.name},
+                headers=_api_headers(),
+                timeout=aiohttp.ClientTimeout(total=5),
+            )
+    except Exception:
+        pass
+
+    # 最初に書き込めるテキストチャンネルにセットアップガイドを送信
+    manual_url = f"{VERCEL_API_URL}/manual"
+    dashboard_url = f"{VERCEL_API_URL}/dashboard/{guild_id}"
+
+    embed = discord.Embed(
+        title="👋 Core へようこそ！",
+        description=(
+            "案件管理 Bot **Core** がサーバーに参加しました。\n"
+            "以下の手順でセットアップを行ってください。"
+        ),
+        color=0x00FFFF,
+    )
+    embed.add_field(
+        name="① 募集ボードを設定",
+        value="案件を投稿するチャンネルで\n`!set_board` を実行",
+        inline=False,
+    )
+    embed.add_field(
+        name="② 進行チャンネルを設定",
+        value="スレッドを投下するチャンネルで\n`!set_progress` を実行",
+        inline=False,
+    )
+    embed.add_field(
+        name="③ メンバー登録（任意）",
+        value="`!register_email [Gmail]` でGmail登録するとGoogle連携が有効になります",
+        inline=False,
+    )
+    embed.add_field(
+        name="📊 ダッシュボード",
+        value=f"[{dashboard_url}]({dashboard_url})\n案件の一覧・ステータス管理はここで",
+        inline=False,
+    )
+    embed.add_field(
+        name="📄 セットアップマニュアル",
+        value=f"[{manual_url}]({manual_url})\n詳細な設定方法と使い方はこちら",
+        inline=False,
+    )
+    embed.set_footer(text="困ったときは !guide で使い方を確認できます。")
+
+    for ch in guild.text_channels:
+        if ch.permissions_for(guild.me).send_messages:
+            try:
+                await ch.send(embed=embed)
+            except Exception:
+                pass
+            break
 
 
 @bot.event
@@ -421,6 +543,7 @@ async def on_raw_reaction_add(payload: discord.RawReactionActionEvent):
             member=member,
             user_email=user_email,
             parent_ch=parent_ch,
+            drive_id=drive_folder,
             assign_type="reaction",
             custom_message=custom_msg,
             reply_message=reply_msg,
@@ -473,6 +596,7 @@ async def assign(ctx: commands.Context, member: discord.Member, *, content: str)
             member=member,
             user_email=user_email,
             parent_ch=parent_ch,
+            drive_id=drive_folder,
             assign_type="assign",
         )
         thread = result["thread"]
@@ -584,6 +708,76 @@ async def set_progress(ctx: commands.Context):
 
 @bot.command()
 @commands.has_permissions(administrator=True)
+async def set_reminder(ctx: commands.Context, *days: int):
+    """
+    納期リマインドを送る日数前を設定する。
+    使い方: !set_reminder 7 3 1  → 7日前・3日前・1日前に通知
+    """
+    guild_id = str(ctx.guild.id)
+
+    if not days:
+        # 現在の設定を表示
+        current = guild_reminder_days.get(guild_id, DEFAULT_REMINDER_DAYS)
+        embed = discord.Embed(title="🔔 現在のリマインド設定", color=0x00FFFF)
+        embed.add_field(
+            name="通知タイミング",
+            value="\n".join(f"📅 納期 **{d}日前**" for d in current),
+        )
+        embed.set_footer(text="変更: !set_reminder 7 3 1（スペース区切りで日数を指定）")
+        await ctx.send(embed=embed)
+        return
+
+    # バリデーション（1〜60日の範囲）
+    valid_days = sorted(set(d for d in days if 1 <= d <= 60), reverse=True)
+    if not valid_days:
+        await ctx.send("⚠️ 1〜60 の範囲で日数を指定してください。例: `!set_reminder 7 3 1`")
+        return
+
+    # メモリに保存
+    guild_reminder_days[guild_id] = valid_days
+
+    # スプレッドシートにも保存（列8 = index 7）
+    reminder_str = ",".join(str(d) for d in valid_days)
+    try:
+        cell = config_sheet.find(guild_id)
+        row  = config_sheet.row_values(cell.row)
+        # 列が足りなければ空文字で埋める
+        while len(row) < 8:
+            row.append("")
+        config_sheet.update_cell(cell.row, 8, reminder_str)
+    except Exception:
+        # 行がなければ新規追加
+        config_sheet.append_row([guild_id, "", ctx.guild.name, "", "", "", "", reminder_str])
+
+    embed = discord.Embed(
+        title="✅ リマインド設定を更新しました",
+        color=0x2ECC71,
+    )
+    embed.add_field(
+        name="通知タイミング",
+        value="\n".join(f"📅 納期 **{d}日前**" for d in valid_days),
+    )
+    embed.set_footer(text="再起動後も設定は維持されます。")
+    await ctx.send(embed=embed)
+
+
+@bot.command()
+async def view_reminder(ctx: commands.Context):
+    """このサーバーのリマインド設定を確認する。"""
+    guild_id = str(ctx.guild.id)
+    current  = guild_reminder_days.get(guild_id, DEFAULT_REMINDER_DAYS)
+    embed    = discord.Embed(title="🔔 リマインド設定", color=0x00FFFF)
+    embed.add_field(
+        name="通知タイミング（このサーバー）",
+        value="\n".join(f"📅 納期 **{d}日前**" for d in current),
+        inline=False,
+    )
+    embed.set_footer(text="管理者は !set_reminder で変更できます。")
+    await ctx.send(embed=embed)
+
+
+@bot.command()
+@commands.has_permissions(administrator=True)
 async def view_config(ctx: commands.Context):
     """現在の設定を確認"""
     config = await get_guild_config(str(ctx.guild.id))
@@ -634,6 +828,21 @@ async def status(ctx: commands.Context):
 
 
 @bot.command()
+async def dashboard(ctx: commands.Context):
+    """サーバー専用ダッシュボードを表示"""
+    guild_id = str(ctx.guild.id)
+    url = f"{VERCEL_API_URL}/dashboard/{guild_id}"
+    
+    embed = discord.Embed(
+        title="📊 サーバー専用ダッシュボード",
+        description=f"このサーバーの案件状況をWebで確認・管理できます。\n\n[ダッシュボードを開く]({url})",
+        color=0x00FFFF
+    )
+    embed.set_footer(text="※ログイン不要で閲覧・編集可能です。")
+    await ctx.send(embed=embed)
+
+
+@bot.command()
 async def guide(ctx: commands.Context):
     """使い方ガイド（更新版）"""
     embed = discord.Embed(title="🎬 Core マニュアル", color=0x00FFFF)
@@ -642,7 +851,8 @@ async def guide(ctx: commands.Context):
     embed.add_field(name="3. 進行", value="スレッドで納期（例: 04/15）を打つとアプリに反映")
     # 追加分
     embed.add_field(name="4. 振分（管理用）", value="`!assign @担当者 [納期] 案件名`", inline=False)
-    embed.add_field(name="💡 通知", value="納期3日前から毎日、担当者に自動リマインドが飛びます", inline=False)
+    embed.add_field(name="5. リマインド確認", value="`!view_reminder`", inline=False)
+    embed.add_field(name="💡 通知（管理者設定）", value="`!set_reminder 7 3 1` で納期7日前・3日前・1日前に自動リマインド", inline=False)
     
     await ctx.send(embed=embed)
 
