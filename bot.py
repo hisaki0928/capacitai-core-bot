@@ -828,6 +828,41 @@ async def status(ctx: commands.Context):
 
 
 @bot.command()
+async def my_tasks(ctx: commands.Context):
+    """自分のタスク管理ページを表示（メンバー用）"""
+    guild_id = str(ctx.guild.id)
+    worker   = ctx.author.display_name
+    url      = f"{VERCEL_API_URL}/member/{guild_id}?worker={worker}"
+    embed = discord.Embed(
+        title="📋 マイタスク",
+        description=f"あなた専用のタスク管理ページです。\n\n[マイタスクを開く]({url})",
+        color=0x9B59B6,
+    )
+    embed.add_field(name="できること",
+        value="✅ タスクの追加・完了\n📅 期限管理\n🔄 Google Tasks と同期",
+        inline=False)
+    embed.set_footer(text=f"担当者: {worker}")
+    await ctx.send(embed=embed)
+
+
+@bot.command()
+@commands.has_permissions(administrator=True)
+async def team_tasks(ctx: commands.Context):
+    """チーム全体のキャパ管理ページを表示（管理者用）"""
+    guild_id = str(ctx.guild.id)
+    url      = f"{VERCEL_API_URL}/manager/{guild_id}"
+    embed = discord.Embed(
+        title="👔 チームキャパシティ管理",
+        description=f"全メンバーのタスク・キャパシティを管理できます。\n\n[マネージャー画面を開く]({url})",
+        color=0xF39C12,
+    )
+    embed.add_field(name="できること",
+        value="👥 全メンバーのキャパ確認\n📊 タスク割り当て\n⚠️ 過負荷・期限超過の検知\n🔄 Google Tasks と同期",
+        inline=False)
+    await ctx.send(embed=embed)
+
+
+@bot.command()
 async def dashboard(ctx: commands.Context):
     """サーバー専用ダッシュボードを表示"""
     guild_id = str(ctx.guild.id)
@@ -851,7 +886,9 @@ async def guide(ctx: commands.Context):
     embed.add_field(name="3. 進行", value="スレッドで納期（例: 04/15）を打つとアプリに反映")
     # 追加分
     embed.add_field(name="4. 振分（管理用）", value="`!assign @担当者 [納期] 案件名`", inline=False)
-    embed.add_field(name="5. リマインド確認", value="`!view_reminder`", inline=False)
+    embed.add_field(name="5. 自分のタスク", value="`!my_tasks` → 個人タスク管理ページ", inline=False)
+    embed.add_field(name="6. チーム管理（管理者）", value="`!team_tasks` → メンバーキャパ管理ページ", inline=False)
+    embed.add_field(name="7. リマインド確認", value="`!view_reminder`", inline=False)
     embed.add_field(name="💡 通知（管理者設定）", value="`!set_reminder 7 3 1` で納期7日前・3日前・1日前に自動リマインド", inline=False)
     
     await ctx.send(embed=embed)
