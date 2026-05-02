@@ -829,44 +829,50 @@ async def status(ctx: commands.Context):
 
 @bot.command()
 async def my_tasks(ctx: commands.Context):
-    """自分のタスク管理ページを表示（メンバー用）"""
+    """ダッシュボードを開く（ロールに応じてメンバー/マネージャー画面が表示される）"""
     guild_id = str(ctx.guild.id)
-    worker   = ctx.author.display_name
-    url      = f"{VERCEL_API_URL}/member/{guild_id}?worker={worker}"
+    url      = f"{VERCEL_API_URL}/app/{guild_id}"
     embed = discord.Embed(
-        title="📋 マイタスク",
-        description=f"あなた専用のタスク管理ページです。\n\n[マイタスクを開く]({url})",
+        title="🏠 CapacitAI ダッシュボード",
+        description=(
+            f"Discordのロールに応じた画面が表示されます。\n\n"
+            f"[ダッシュボードを開く]({url})"
+        ),
         color=0x9B59B6,
     )
-    embed.add_field(name="できること",
-        value="✅ タスクの追加・完了\n📅 期限管理\n🔄 Google Tasks と同期",
-        inline=False)
-    embed.set_footer(text=f"担当者: {worker}")
+    embed.add_field(
+        name="メンバー画面",
+        value="タスク管理・キャパ確認・SOS・設定",
+        inline=True,
+    )
+    embed.add_field(
+        name="マネージャー画面",
+        value="チーム監視・タスク割り当て・設定",
+        inline=True,
+    )
+    embed.set_footer(text="Discord でログインするとロールが自動判定されます")
     await ctx.send(embed=embed)
 
 
 @bot.command()
 @commands.has_permissions(administrator=True)
 async def team_tasks(ctx: commands.Context):
-    """チーム全体のキャパ管理ページを表示（管理者用）"""
+    """チーム管理ダッシュボードを開く（管理者用ショートカット）"""
     guild_id = str(ctx.guild.id)
-    url      = f"{VERCEL_API_URL}/manager/{guild_id}"
+    url      = f"{VERCEL_API_URL}/app/{guild_id}"
     embed = discord.Embed(
         title="👔 チームキャパシティ管理",
-        description=f"全メンバーのタスク・キャパシティを管理できます。\n\n[マネージャー画面を開く]({url})",
+        description=f"Discordでログインするとマネージャー画面が表示されます。\n\n[ダッシュボードを開く]({url})",
         color=0xF39C12,
     )
-    embed.add_field(name="できること",
-        value="👥 全メンバーのキャパ確認\n📊 タスク割り当て\n⚠️ 過負荷・期限超過の検知\n🔄 Google Tasks と同期",
-        inline=False)
     await ctx.send(embed=embed)
 
 
 @bot.command()
 async def dashboard(ctx: commands.Context):
-    """サーバー専用ダッシュボードを表示"""
+    """サーバー専用ダッシュボードを表示（統一URL）"""
     guild_id = str(ctx.guild.id)
-    url = f"{VERCEL_API_URL}/dashboard/{guild_id}"
+    url = f"{VERCEL_API_URL}/app/{guild_id}"
     
     embed = discord.Embed(
         title="📊 サーバー専用ダッシュボード",
